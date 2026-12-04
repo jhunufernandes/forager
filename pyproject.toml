@@ -6,7 +6,7 @@ requires = [
 
 [project]
 name = "forager"
-version = "0.0.1"
+version = "0.1.0"
 authors = [
   { name = "Jhunu Fernandes", email = "jhunu.fernandes@gmail.com" },
 ]
