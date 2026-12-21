@@ -6,11 +6,11 @@ requires = [
 
 [project]
 name = "forager"
-version = "0.1.0"
+version = "0.2.0"
 authors = [
   { name = "Jhunu Fernandes", email = "jhunu.fernandes@gmail.com" },
 ]
-description = "one loop over a folder: filter, ask an LLM, filter, act"
+description = "one generic loop over a folder: filter, process, filter, act"
 readme = "README.md"
 requires-python = ">= 3.14"
 classifiers = [

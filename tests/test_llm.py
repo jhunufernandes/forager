@@ -26,7 +26,7 @@ class LlmTests(unittest.TestCase):
 
     def setUp(self) -> None:
         """Disable the retry sleep during tests."""
-        sleep_patcher = mock.patch("forager.time.sleep")
+        sleep_patcher = mock.patch("forager.llm.time.sleep")
         sleep_patcher.start()
         self.addCleanup(sleep_patcher.stop)
 
@@ -34,7 +34,7 @@ class LlmTests(unittest.TestCase):
         """Patch the OpenAI client factory and return the stubbed client."""
         client = mock.Mock()
         client.chat.completions.create.side_effect = side_effect
-        patcher = mock.patch("forager.openai.OpenAI", mock.Mock(return_value=client))
+        patcher = mock.patch("forager.llm.openai.OpenAI", mock.Mock(return_value=client))
         self.addCleanup(patcher.stop)
         patcher.start()
         return client

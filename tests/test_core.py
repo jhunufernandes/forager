@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Jhunu Fernandes. All rights reserved.
-"""Tests for forager: the filter/llm/filter/action loop."""
+"""Tests for the generic filter/process/filter/action pipeline."""
 
 import pathlib
 import tempfile
@@ -34,21 +34,29 @@ class RunTests(unittest.TestCase):
         self,
         *,
         file_filter: collections.abc.Callable[[pathlib.Path], bool] | None = None,
-        llm: collections.abc.Callable[[pathlib.Path], str | None] | None = None,
-        result_filter: collections.abc.Callable[[str | None], bool] | None = None,
+        process: collections.abc.Callable[[pathlib.Path], object] | None = None,
+        result_filter: collections.abc.Callable[[object], bool] | None = None,
         action: (
-            collections.abc.Callable[[pathlib.Path, str | None, pathlib.Path], pathlib.Path | None] | None
+            collections.abc.Callable[[pathlib.Path, object, pathlib.Path | None], pathlib.Path | None] | None
         ) = None,
         recursive: bool = False,
     ) -> forager.Forager:
-        """Return a pipeline with passing filters and a rename action, unless overridden."""
+        """Return a pipeline with passing filters and a simple result/action."""
         return forager.Forager(
             file_filter=file_filter or (lambda _source: True),
-            llm=llm or (lambda source: f"answer-{source.name}"),
-            result_filter=result_filter or (lambda _response: True),
-            action=action or (lambda _source, response, output_dir: output_dir / str(response)),
+            process=process or (lambda source: f"answer-{source.name}"),
+            result_filter=result_filter or (lambda _result: True),
+            action=action or self._default_action,
             recursive=recursive,
         )
+
+    @staticmethod
+    def _default_action(
+        _source: pathlib.Path,
+        result: object,
+        output_dir: pathlib.Path | None,
+    ) -> pathlib.Path | None:
+        return output_dir / str(result) if output_dir is not None else None
 
     def test_processes_every_file_end_to_end(self) -> None:
         """Every file is handed to the action in sorted order."""
@@ -56,82 +64,146 @@ class RunTests(unittest.TestCase):
         second = touch(self.input_dir, "b.txt")
         processed: list[pathlib.Path] = []
 
-        def action(source: pathlib.Path, _response: str | None, _output_dir: pathlib.Path) -> None:
+        def action(source: pathlib.Path, _result: object, _output_dir: pathlib.Path | None) -> None:
             processed.append(source)
 
-        self.make_pipeline(action=action).run(self.input_dir, self.output_dir)
+        run_result = self.make_pipeline(action=action).run(self.input_dir, self.output_dir)
         self.assertEqual(processed, [first, second])
         self.assertTrue(self.output_dir.is_dir())
+        self.assertIsNone(run_result)
 
-    def test_file_filter_skips_file_before_llm(self) -> None:
-        """A file rejected by the file filter never reaches the LLM."""
+    def test_file_filter_skips_file_before_process(self) -> None:
+        """A file rejected by the file filter never reaches processing."""
         touch(self.input_dir, "a.txt")
         calls: list[str] = []
-        self.make_pipeline(
+        run_result = self.make_pipeline(
             file_filter=lambda source: source.name.startswith("x"),
-            llm=lambda source: calls.append(source.name) or "answer",
+            process=lambda source: calls.append(source.name) or "answer",
         ).run(self.input_dir, self.output_dir)
         self.assertEqual(calls, [])
+        self.assertIsNone(run_result)
 
     def test_result_filter_skips_file_before_action(self) -> None:
-        """A response rejected by the result filter never reaches the action."""
+        """A result rejected by the result filter never reaches the action."""
         touch(self.input_dir, "a.txt")
         applied: list[str] = []
-        self.make_pipeline(
-            result_filter=lambda _response: False,
-            action=lambda source, _response, _output_dir: applied.append(source.name),
+        run_result = self.make_pipeline(
+            result_filter=lambda _result: False,
+            action=lambda source, _result, _output_dir: applied.append(source.name),
         ).run(self.input_dir, self.output_dir)
         self.assertEqual(applied, [])
+        self.assertIsNone(run_result)
 
-    def test_action_receives_response_and_output_dir(self) -> None:
-        """The action receives the source file, the LLM response, and the output dir."""
+    def test_action_receives_result_and_converted_output_dir(self) -> None:
+        """String directories become paths and the exact result reaches the action."""
         source = touch(self.input_dir, "a.txt")
         seen: dict[str, object] = {}
         self.make_pipeline(
-            action=lambda source, response, output_dir: (
-                seen.update(source=source, response=response, output_dir=output_dir) or None
+            action=lambda source, result, output_dir: (
+                seen.update(source=source, result=result, output_dir=output_dir) or None
             ),
-        ).run(self.input_dir, self.output_dir)
+        ).run(str(self.input_dir), str(self.output_dir))
         self.assertEqual(seen["source"], source)
-        self.assertEqual(seen["response"], "answer-a.txt")
+        self.assertEqual(seen["result"], "answer-a.txt")
         self.assertEqual(seen["output_dir"], self.output_dir)
+        self.assertIsInstance(seen["output_dir"], pathlib.Path)
 
-    def test_failure_on_one_file_does_not_stop_the_run(self) -> None:
-        """A failing action on one file lets the remaining files proceed."""
+    def test_dict_results_pass_through_without_serialization(self) -> None:
+        """Dictionaries and other arbitrary objects remain intact between stages."""
         touch(self.input_dir, "a.txt")
+        result = {"name": "renamed", "confidence": 0.9}
+        filtered: list[object] = []
+        acted: list[object] = []
+
+        def result_filter(candidate: object) -> bool:
+            filtered.append(candidate)
+            return True
+
+        def action(_source: pathlib.Path, candidate: object, _output_dir: pathlib.Path | None) -> None:
+            acted.append(candidate)
+
+        run_result = self.make_pipeline(
+            process=lambda _source: result,
+            result_filter=result_filter,
+            action=action,
+        ).run(self.input_dir)
+        self.assertIs(filtered[0], result)
+        self.assertIs(acted[0], result)
+        self.assertIsNone(run_result)
+
+    def test_omitted_output_dir_has_no_filesystem_side_effect(self) -> None:
+        """No output directory is created when the argument is omitted."""
+        touch(self.input_dir, "a.txt")
+        output_dirs: list[pathlib.Path | None] = []
+        run_result = self.make_pipeline(
+            action=lambda _source, _result, output_dir: output_dirs.append(output_dir),
+        ).run(self.input_dir)
+        self.assertEqual(output_dirs, [None])
+        self.assertFalse(self.output_dir.exists())
+        self.assertIsNone(run_result)
+
+    def test_failures_have_exact_stages_and_do_not_stop_the_run(self) -> None:
+        """Every stage logs its own exception and the next file still succeeds."""
+        first = touch(self.input_dir, "a.txt")
         touch(self.input_dir, "b.txt")
-        processed: list[str] = []
+        for stage in ("file_filter", "process", "result_filter", "action"):
+            with self.subTest(stage=stage):
+                processed: list[str] = []
 
-        def action(source: pathlib.Path, _response: str | None, output_dir: pathlib.Path) -> pathlib.Path:
-            if source.name == "a.txt":
-                message = "boom"
-                raise ValueError(message)
-            processed.append(source.name)
-            return output_dir / "ok"
+                def file_filter(source: pathlib.Path, _stage: str = stage) -> bool:
+                    if _stage == "file_filter" and source == first:
+                        message = "boom"
+                        raise ValueError(message)
+                    return True
 
-        self.make_pipeline(action=action).run(self.input_dir, self.output_dir)
-        self.assertEqual(processed, ["b.txt"])
+                def process(source: pathlib.Path, _stage: str = stage) -> str:
+                    if _stage == "process" and source == first:
+                        message = "boom"
+                        raise ValueError(message)
+                    return source.name
 
-    def test_llm_failure_does_not_stop_the_run(self) -> None:
-        """A failing LLM call is swallowed instead of aborting the run."""
-        touch(self.input_dir, "a.txt")
+                def result_filter(result: object, _stage: str = stage) -> bool:
+                    if _stage == "result_filter" and result == first.name:
+                        message = "boom"
+                        raise ValueError(message)
+                    return True
 
-        def failing_llm(_source: pathlib.Path) -> str | None:
-            message = "no llm"
-            raise ValueError(message)
+                def action(
+                    source: pathlib.Path,
+                    _result: object,
+                    _output_dir: pathlib.Path | None,
+                    _stage: str = stage,
+                    _processed: list[str] = processed,
+                ) -> None:
+                    if _stage == "action" and source == first:
+                        message = "boom"
+                        raise ValueError(message)
+                    _processed.append(source.name)
 
-        self.make_pipeline(llm=failing_llm).run(self.input_dir, self.output_dir)
+                pipeline = self.make_pipeline(
+                    file_filter=file_filter,
+                    process=process,
+                    result_filter=result_filter,
+                    action=action,
+                )
+                with self.assertLogs("forager.pipeline", level="ERROR") as logs:
+                    run_result = pipeline.run(self.input_dir)
+                self.assertIsNone(run_result)
+                self.assertEqual(processed, ["b.txt"])
+                self.assertIn(f"during {stage}", logs.output[0])
+                self.assertIn("ValueError: boom", logs.output[0])
 
     def test_recursive_walks_subdirectories(self) -> None:
         """With recursive enabled, files in subdirectories are processed too."""
         (self.input_dir / "sub").mkdir()
         nested = touch(self.input_dir / "sub", "n.txt")
         processed: list[pathlib.Path] = []
-        self.make_pipeline(
+        run_result = self.make_pipeline(
             recursive=True,
-            action=lambda source, _response, _output_dir: processed.append(source),
+            action=lambda source, _result, _output_dir: processed.append(source),
         ).run(self.input_dir, self.output_dir)
         self.assertEqual(processed, [nested])
+        self.assertIsNone(run_result)
 
     def test_missing_input_dir_raises(self) -> None:
         """A missing input folder raises FileNotFoundError."""
@@ -141,17 +213,10 @@ class RunTests(unittest.TestCase):
 
     def test_input_dir_not_a_directory_raises(self) -> None:
         """An input folder that is a file raises NotADirectoryError."""
-        with tempfile.TemporaryDirectory() as name:
-            parent = pathlib.Path(name)
-            file = parent / "file.txt"
-            file.touch()
-            with self.assertRaises(NotADirectoryError):
-                forager.Forager(
-                    file_filter=lambda _: True,
-                    llm=lambda _: None,
-                    result_filter=lambda _: True,
-                    action=lambda *_: None,
-                ).run(file, parent / "out")
+        file = self.input_dir / "file.txt"
+        file.touch()
+        with self.assertRaises(NotADirectoryError):
+            self.make_pipeline().run(file, self.output_dir)
 
 
 if __name__ == "__main__":
